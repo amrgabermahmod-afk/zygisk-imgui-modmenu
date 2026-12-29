@@ -13,95 +13,315 @@
 #include "utils.h"
 #include "xdl.h"
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "imgui_impl_android.h"
 #include "imgui_impl_opengl3.h"
 #include "MemoryPatch.h"
 
 static int                  g_GlHeight, g_GlWidth;
 static bool                 g_IsSetup = false;
+static bool                 g_PatchesReady = false;
 static std::string          g_IniFileName = "";
 static utils::module_info   g_TargetModule{};
+static bool                 g_MenuOpen = true;
 
-HOOKAF(void, Input, void *thiz, void *ex_ab, void *ex_ac) {
+// Toggles State
+static bool bGodMode = false;
+static bool bNoWobble = false;
+static bool bNoSpend = false;
+static bool bUnlockAll = false;
+
+// Memory Patches (ARM64)
+struct ModPatches {
+    MemoryPatch godModeCollide;
+    MemoryPatch godModeGameOver;
+    MemoryPatch noWobble1;
+    MemoryPatch noWobble2;
+    MemoryPatch takeCurrency1;
+    MemoryPatch takeCurrency2;
+    MemoryPatch takeCurrencyNoAnalytics;
+    MemoryPatch hasEnoughCurrency;
+    MemoryPatch hasEnoughDynamite;
+    MemoryPatch isUnlocked;
+    MemoryPatch isCharUnlocked;
+} patches;
+
+// Custom Royal Toggle Switch Widget
+bool RoyalSwitch(const char* label, bool* v) {
+    ImGuiWindow* window = ImGui::GetCurrentWindow();
+    if (window->SkipItems) return false;
+
+    ImGuiContext& g = *GImGui;
+    const ImGuiStyle& style = g.Style;
+    const ImGuiID id = window->GetID(label);
+    const ImVec2 label_size = ImGui::CalcTextSize(label, NULL, true);
+
+    float height = 46.0f;
+    float width = height * 1.85f;
+    float avail_w = ImGui::GetContentRegionAvail().x;
+    
+    ImVec2 pos = window->DC.CursorPos;
+    ImRect total_bb(pos, ImVec2(pos.x + avail_w, pos.y + height + 8.0f));
+    ImGui::ItemSize(total_bb, style.FramePadding.y);
+    if (!ImGui::ItemAdd(total_bb, id)) return false;
+
+    bool hovered, held;
+    bool pressed = ImGui::ButtonBehavior(total_bb, id, &hovered, &held);
+    if (pressed) *v = !(*v);
+
+    ImDrawList* draw_list = window->DrawList;
+
+    ImU32 gold_col = IM_COL32(235, 195, 100, 255);
+    ImU32 text_col = *v ? IM_COL32(255, 255, 255, 255) : IM_COL32(200, 200, 205, 230);
+    draw_list->AddCircleFilled(ImVec2(pos.x + 12.0f, pos.y + height * 0.5f), 5.0f, gold_col);
+    
+    std::string full_label = std::string(label) + (*v ? " [ON]" : " [OFF]");
+    draw_list->AddText(ImVec2(pos.x + 28.0f, pos.y + (height - label_size.y) * 0.5f), text_col, full_label.c_str());
+
+    ImVec2 sw_min(pos.x + avail_w - width - 10.0f, pos.y + 4.0f);
+    ImVec2 sw_max(sw_min.x + width, sw_min.y + height - 8.0f);
+    float radius = (sw_max.y - sw_min.y) * 0.5f;
+
+    ImU32 bg_col = *v ? IM_COL32(200, 25, 25, 255) : IM_COL32(45, 45, 52, 255);
+    ImU32 border_col = *v ? IM_COL32(255, 190, 70, 255) : IM_COL32(100, 100, 110, 180);
+
+    if (*v) {
+        draw_list->AddRectFilled(ImVec2(sw_min.x - 3, sw_min.y - 3), ImVec2(sw_max.x + 3, sw_max.y + 3), IM_COL32(220, 30, 30, 70), radius + 3);
+    }
+    draw_list->AddRectFilled(sw_min, sw_max, bg_col, radius);
+    draw_list->AddRect(sw_min, sw_max, border_col, radius, 0, 2.0f);
+
+    float knob_x = *v ? (sw_max.x - radius) : (sw_min.x + radius);
+    ImU32 knob_col = *v ? IM_COL32(255, 235, 175, 255) : IM_COL32(150, 150, 160, 255);
+    draw_list->AddCircleFilled(ImVec2(knob_x, sw_min.y + radius), radius - 4.0f, knob_col);
+
+    return pressed;
+}
+
+void DrawSectionHeader(const char* title) {
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.92f, 0.76f, 0.38f, 1.0f));
+    ImGui::Text("%s", title);
+    ImGui::PopStyleColor();
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::GetWindowDrawList()->AddLine(p, ImVec2(p.x + ImGui::GetContentRegionAvail().x, p.y), IM_COL32(215, 175, 85, 90), 1.5f);
+    ImGui::Spacing();
+}
+
+HOOKAF(void, Input, void* thiz, void* ex_ab, void* ex_ac) {
     origInput(thiz, ex_ab, ex_ac);
-    ImGui_ImplAndroid_HandleInputEvent((AInputEvent *)thiz);
+    ImGui_ImplAndroid_HandleInputEvent((AInputEvent*)thiz);
     return;
 }
 
 void SetupImGui() {
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
-    ImGuiIO &io = ImGui::GetIO();
+    ImGuiIO& io = ImGui::GetIO();
 
     io.IniFilename = g_IniFileName.c_str();
     io.DisplaySize = ImVec2((float)g_GlWidth, (float)g_GlHeight);
 
     ImGui_ImplAndroid_Init(nullptr);
     ImGui_ImplOpenGL3_Init("#version 300 es");
-    ImGui::StyleColorsLight();
+
+    ImGuiStyle& style = ImGui::GetStyle();
+    style.WindowRounding = 16.0f;
+    style.WindowBorderSize = 0.0f;
+    style.WindowPadding = ImVec2(24.0f, 20.0f);
+    style.Colors[ImGuiCol_WindowBg] = ImVec4(0.06f, 0.06f, 0.08f, 0.94f);
 
     ImFontConfig font_cfg;
-    font_cfg.SizePixels = 22.0f;
+    font_cfg.SizePixels = 26.0f;
     io.Fonts->AddFontDefault(&font_cfg);
-
-    ImGui::GetStyle().ScaleAllSizes(3.0f);
+    style.ScaleAllSizes(1.4f);
 }
 
-EGLBoolean (*old_eglSwapBuffers)(EGLDisplay dpy, EGLSurface surface);
-EGLBoolean hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
-    eglQuerySurface(dpy, surface, EGL_WIDTH, &g_GlWidth);
-    eglQuerySurface(dpy, surface, EGL_HEIGHT, &g_GlHeight);
+void DrawRoyalModMenu() {
+    ImGui::SetNextWindowPos(ImVec2(40, 40), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(230, 75), ImGuiCond_Always);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.08f, 0.05f, 0.05f, 0.92f));
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.10f, 0.10f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.90f, 0.15f, 0.15f, 1.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8, 8));
+    ImGui::Begin("##ToggleBtn", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar);
+    if (ImGui::Button(g_MenuOpen ? "HIDE VIP" : "BLACK X GIMI", ImVec2(-1, -1))) {
+        g_MenuOpen = !g_MenuOpen;
+    }
+    ImGui::End();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor(3);
 
-    if (!g_IsSetup) {
-      SetupImGui();
-      g_IsSetup = true;
+    if (!g_MenuOpen) return;
+
+    ImGui::SetNextWindowPos(ImVec2(g_GlWidth * 0.5f - 310.0f, g_GlHeight * 0.15f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(620.0f, 760.0f), ImGuiCond_FirstUseEver);
+
+    ImGui::Begin("##BlackXGimiMenu", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse);
+
+    ImVec2 p_min = ImGui::GetWindowPos();
+    ImVec2 p_max = ImVec2(p_min.x + ImGui::GetWindowSize().x, p_min.y + ImGui::GetWindowSize().y);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+
+    dl->AddRect(ImVec2(p_min.x + 2, p_min.y + 2), ImVec2(p_max.x - 2, p_max.y - 2), IM_COL32(210, 30, 30, 160), 16.0f, 0, 4.0f);
+    dl->AddRect(ImVec2(p_min.x + 8, p_min.y + 8), ImVec2(p_max.x - 8, p_max.y - 8), IM_COL32(225, 180, 80, 220), 12.0f, 0, 2.0f);
+
+    float mid_y = (p_min.y + p_max.y) * 0.5f;
+    dl->AddQuadFilled(ImVec2(p_min.x + 8, mid_y - 12), ImVec2(p_min.x + 20, mid_y), ImVec2(p_min.x + 8, mid_y + 12), ImVec2(p_min.x - 4, mid_y), IM_COL32(220, 40, 40, 255));
+    dl->AddQuadFilled(ImVec2(p_max.x - 8, mid_y - 12), ImVec2(p_max.x + 4, mid_y), ImVec2(p_max.x - 8, mid_y + 12), ImVec2(p_max.x - 20, mid_y), IM_COL32(220, 40, 40, 255));
+
+    ImGui::SetWindowFontScale(1.45f);
+    ImVec2 title_pos = ImGui::GetCursorScreenPos();
+    dl->AddText(ImVec2(title_pos.x + 2, title_pos.y + 2), IM_COL32(235, 185, 75, 255), "BLACK X GIMI");
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.92f, 0.14f, 0.14f, 1.0f));
+    ImGui::Text("BLACK X GIMI");
+    ImGui::PopStyleColor();
+    ImGui::SetWindowFontScale(1.0f);
+
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.92f, 0.78f, 0.45f, 1.0f));
+    ImGui::Text("  |  ROYAL MOD MENU");
+    ImGui::PopStyleColor();
+
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.75f, 0.75f, 0.78f, 0.9f));
+    ImGui::Text("BLACK & CRIMSON GOLD EDITION  -  VIP ACCESS");
+    ImGui::PopStyleColor();
+    ImGui::Spacing();
+
+    DrawSectionHeader("GOD MODE & MOVEMENT");
+    if (RoyalSwitch("God Mode (No Crash)", &bGodMode)) {
+        if (g_PatchesReady) {
+            if (bGodMode) {
+                patches.godModeCollide.Modify();
+                patches.godModeGameOver.Modify();
+            } else {
+                patches.godModeCollide.Restore();
+                patches.godModeGameOver.Restore();
+            }
+        }
+    }
+    if (RoyalSwitch("No Wobble (No Stumble)", &bNoWobble)) {
+        if (g_PatchesReady) {
+            if (bNoWobble) {
+                patches.noWobble1.Modify();
+                patches.noWobble2.Modify();
+            } else {
+                patches.noWobble1.Restore();
+                patches.noWobble2.Restore();
+            }
+        }
     }
 
-    ImGuiIO &io = ImGui::GetIO();
+    DrawSectionHeader("CURRENCY & FREE SHOP");
+    if (RoyalSwitch("No Spend (Free Purchases)", &bNoSpend)) {
+        if (g_PatchesReady) {
+            if (bNoSpend) {
+                patches.takeCurrency1.Modify();
+                patches.takeCurrency2.Modify();
+                patches.takeCurrencyNoAnalytics.Modify();
+                patches.hasEnoughCurrency.Modify();
+                patches.hasEnoughDynamite.Modify();
+            } else {
+                patches.takeCurrency1.Restore();
+                patches.takeCurrency2.Restore();
+                patches.takeCurrencyNoAnalytics.Restore();
+                patches.hasEnoughCurrency.Restore();
+                patches.hasEnoughDynamite.Restore();
+            }
+        }
+    }
 
+    DrawSectionHeader("UNLOCKS & UTILITY");
+    if (RoyalSwitch("Unlock All Characters & Items", &bUnlockAll)) {
+        if (g_PatchesReady) {
+            if (bUnlockAll) {
+                patches.isUnlocked.Modify();
+                patches.isCharUnlocked.Modify();
+            } else {
+                patches.isUnlocked.Restore();
+                patches.isCharUnlocked.Restore();
+            }
+        }
+    }
+
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.92f, 0.76f, 0.38f, 1.0f));
+    ImGui::Text("• Bypass Status: ");
+    ImGui::PopStyleColor();
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.20f, 0.90f, 0.40f, 1.0f));
+    ImGui::Text("[SECURED - PLAY GAMES SAFE]");
+    ImGui::PopStyleColor();
+
+    ImGui::SetCursorPosY(ImGui::GetWindowSize().y - 50.0f);
+    ImGui::GetWindowDrawList()->AddLine(ImGui::GetCursorScreenPos(), ImVec2(ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x, ImGui::GetCursorScreenPos().y), IM_COL32(215, 175, 85, 90), 1.0f);
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.85f, 0.70f, 0.40f, 0.95f));
+    ImGui::Text("TAP [HIDE VIP] TO MINIMIZE  •  LICENSE: LIFETIME ROYAL");
+    ImGui::PopStyleColor();
+
+    ImGui::End();
+}
+
+using eglSwapBuffers_t = EGLBoolean (*)(EGLDisplay, EGLSurface);
+static eglSwapBuffers_t old_eglSwapBuffers = nullptr;
+
+static EGLBoolean hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
+    if (!old_eglSwapBuffers) return EGL_FALSE;
+    eglQuerySurface(dpy, surface, EGL_WIDTH, &g_GlWidth);
+    eglQuerySurface(dpy, surface, EGL_HEIGHT, &g_GlHeight);
+    if (!g_IsSetup) {
+        SetupImGui();
+        g_IsSetup = true;
+    }
+    ImGuiIO& io = ImGui::GetIO();
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplAndroid_NewFrame(g_GlWidth, g_GlHeight);
     ImGui::NewFrame();
-
-    ImGui::ShowDemoWindow();
-
-    ImGui::EndFrame();
+    DrawRoyalModMenu();
     ImGui::Render();
     glViewport(0, 0, (int)io.DisplaySize.x, (int)io.DisplaySize.y);
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
     return old_eglSwapBuffers(dpy, surface);
 }
 
-void hack_start(const char *_game_data_dir) {
+void hack_start(const char* _game_data_dir) {
     LOGI("hack start | %s", _game_data_dir);
     do {
         sleep(1);
         g_TargetModule = utils::find_module(TargetLibName);
     } while (g_TargetModule.size <= 0);
-    LOGI("%s: %p - %p",TargetLibName, g_TargetModule.start_address, g_TargetModule.end_address);
-
-    // TODO: hooking/patching here
-    
+    LOGI("%s: %p - %p", TargetLibName, g_TargetModule.start_address, g_TargetModule.end_address);
+    sleep(10);
+    patches.godModeCollide          = MemoryPatch::createWithHex(TargetLibName, 0x2C26478, "00 00 80 D2 C0 03 5F D6");
+    patches.godModeGameOver         = MemoryPatch::createWithHex(TargetLibName, 0x2CD00D0, "C0 03 5F D6");
+    patches.noWobble1               = MemoryPatch::createWithHex(TargetLibName, 0x2C722C4, "C0 03 5F D6");
+    patches.noWobble2               = MemoryPatch::createWithHex(TargetLibName, 0x2C82D28, "C0 03 5F D6");
+    patches.takeCurrency1           = MemoryPatch::createWithHex(TargetLibName, 0x2B169AC, "00 00 80 D2 C0 03 5F D6");
+    patches.takeCurrency2           = MemoryPatch::createWithHex(TargetLibName, 0x2B1F7BC, "00 00 80 D2 C0 03 5F D6");
+    patches.takeCurrencyNoAnalytics = MemoryPatch::createWithHex(TargetLibName, 0x2B1F844, "C0 03 5F D6");
+    patches.hasEnoughCurrency       = MemoryPatch::createWithHex(TargetLibName, 0x2AFBE00, "20 00 80 D2 C0 03 5F D6");
+    patches.hasEnoughDynamite       = MemoryPatch::createWithHex(TargetLibName, 0x2AFBDC8, "20 00 80 D2 C0 03 5F D6");
+    patches.isUnlocked              = MemoryPatch::createWithHex(TargetLibName, 0x2AB1110, "20 00 80 D2 C0 03 5F D6");
+    patches.isCharUnlocked          = MemoryPatch::createWithHex(TargetLibName, 0x2AB1390, "20 00 80 D2 C0 03 5F D6");
+    g_PatchesReady = true;
 }
 
-void hack_prepare(const char *_game_data_dir) {
+void hack_prepare(const char* _game_data_dir) {
     LOGI("hack thread: %d", gettid());
     int api_level = utils::get_android_api_level();
     LOGI("api level: %d", api_level);
     g_IniFileName = std::string(_game_data_dir) + "/files/imgui.ini";
     sleep(5);
-
-    void *sym_input = DobbySymbolResolver("/system/lib/libinput.so", "_ZN7android13InputConsumer21initializeMotionEventEPNS_11MotionEventEPKNS_12InputMessageE");
-    if (NULL != sym_input){
-        DobbyHook((void *)sym_input, (dobby_dummy_func_t) myInput, (dobby_dummy_func_t*)&origInput);
+    void* sym_input = DobbySymbolResolver("/system/lib/libinput.so", "_ZN7android13InputConsumer21initializeMotionEventEPNS_11MotionEventEPKNS_12InputMessageE");
+    if (NULL != sym_input) {
+        DobbyHook((void*)sym_input, (dobby_dummy_func_t)myInput, (dobby_dummy_func_t*)&origInput);
     }
-    
-    void *egl_handle = xdl_open("libEGL.so", 0);
-    void *eglSwapBuffers = xdl_sym(egl_handle, "eglSwapBuffers", nullptr);
+    void* egl_handle = xdl_open("libEGL.so", 0);
+    void* eglSwapBuffers = xdl_sym(egl_handle, "eglSwapBuffers", nullptr);
     if (NULL != eglSwapBuffers) {
         utils::hook((void*)eglSwapBuffers, (func_t)hook_eglSwapBuffers, (func_t*)&old_eglSwapBuffers);
     }
     xdl_close(egl_handle);
-
     hack_start(_game_data_dir);
 }

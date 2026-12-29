@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <unistd.h>
 #include <dlfcn.h>
+#include <link.h>
 #include <string>
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
@@ -18,28 +19,26 @@
 #include "imgui_impl_opengl3.h"
 #include "MemoryPatch.h"
 
-#if __has_include("Dobby/dobby.h")
-#include "Dobby/dobby.h"
-#endif
-
 static int                  g_GlHeight = 0, g_GlWidth = 0;
 static bool                 g_IsSetup = false;
 static bool                 g_PatchesReady = false;
 static std::string          g_IniFileName = "";
-static utils::module_info   g_TargetModule{};
 static bool                 g_MenuOpen = true;
+static char                 g_StatusMsg[96] = "[SAFE - TAP SWITCH]";
 
 // Toggles State
 static bool bGodMode   = false;
 static bool bNoWobble  = false;
-static bool bFreeBuy   = false; // أولوية الشراء المباشر (HasEnoughCurrency + HasEnoughDynamite)
-static bool bNoSpend   = false; // منع الخصم (TakeCurrency*)
-static bool bUnlockAll = false; // IsUnlocked + IsCharacterUnlocked فقط (بدون ShouldHideCharacter)
+static bool bFreeBuy   = false;
+static bool bNoSpend   = false;
+static bool bUnlockAll = false;
 
-// ARM64 Little-Endian Hex (W0 = 32-bit for Int32 / Boolean)
 constexpr const char* HEX_RET_VOID = "C0 03 5F D6";
 constexpr const char* HEX_RET_ZERO = "00 00 80 52 C0 03 5F D6";
 constexpr const char* HEX_RET_ONE  = "20 00 80 52 C0 03 5F D6";
+
+constexpr uintptr_t RVA_TAKE_CURRENCY_1 = 0x2B169AC;
+constexpr uint32_t  EXPECTED_SIG_TAKE_1 = 0xF81A0FFE;
 
 struct ModPatches {
     MemoryPatch godModeCollide;
@@ -55,16 +54,96 @@ struct ModPatches {
     MemoryPatch isCharUnlocked;
 } patches;
 
+struct Il2CppMapInfo {
+    uintptr_t load_bias = 0;
+    uintptr_t seg_start = 0;
+    uintptr_t seg_end   = 0;
+    bool      found     = false;
+};
+
+static int DlIterCallback(struct dl_phdr_info* info, size_t size, void* data) {
+    (void)size;
+    if (!info || !info->dlpi_name || !info->dlpi_name[0]) return 0;
+    if (!strstr(info->dlpi_name, "libil2cpp.so")) return 0;
+
+    auto* out = static_cast<Il2CppMapInfo*>(data);
+    out->load_bias = static_cast<uintptr_t>(info->dlpi_addr);
+
+    for (int i = 0; i < info->dlpi_phnum; ++i) {
+        const auto& ph = info->dlpi_phdr[i];
+        if (ph.p_type != PT_LOAD) continue;
+        uintptr_t start = out->load_bias + static_cast<uintptr_t>(ph.p_vaddr);
+        uintptr_t end   = start + static_cast<uintptr_t>(ph.p_memsz);
+        uintptr_t target = out->load_bias + RVA_TAKE_CURRENCY_1;
+        if (target >= start && (target + sizeof(uint32_t)) <= end) {
+            out->seg_start = start;
+            out->seg_end   = end;
+            out->found     = true;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static bool IsRangeReadableInMaps(uintptr_t addr, size_t len) {
+    FILE* fp = fopen("/proc/self/maps", "r");
+    if (!fp) return false;
+
+    char line[512];
+    bool ok = false;
+    while (fgets(line, sizeof(line), fp)) {
+        uintptr_t start = 0, end = 0;
+        char perms[8] = {0};
+        if (sscanf(line, "%lx-%lx %4s", &start, &end, perms) == 3) {
+            if (addr >= start && (addr + len) <= end && perms[0] == 'r') {
+                ok = true;
+                break;
+            }
+        }
+    }
+    fclose(fp);
+    return ok;
+}
+
+static uintptr_t FindVerifiedBase(uint32_t* out_sig) {
+    Il2CppMapInfo info{};
+    dl_iterate_phdr(DlIterCallback, &info);
+
+    if (!info.found || info.load_bias == 0) {
+        LOGE("FindVerifiedBase: libil2cpp segment not found for RVA 0x%lX", (unsigned long)RVA_TAKE_CURRENCY_1);
+        return 0;
+    }
+
+    uintptr_t target_addr = info.load_bias + RVA_TAKE_CURRENCY_1;
+    if (!IsRangeReadableInMaps(target_addr, sizeof(uint32_t))) {
+        LOGE("FindVerifiedBase: target 0x%lX not readable in /proc/self/maps", (unsigned long)target_addr);
+        return 0;
+    }
+
+    uint32_t sig = 0;
+    memcpy(&sig, reinterpret_cast<const void*>(target_addr), sizeof(uint32_t));
+    if (out_sig) *out_sig = sig;
+
+    LOGI("FindVerifiedBase: bias=0x%lX target=0x%lX sig=0x%X",
+         (unsigned long)info.load_bias, (unsigned long)target_addr, sig);
+    return info.load_bias;
+}
+
 static bool InitPatchesSafe() {
     if (g_PatchesReady) return true;
 
-    g_TargetModule = utils::find_module(TargetLibName);
-    if (g_TargetModule.start_address == 0 || g_TargetModule.size <= 0) {
-        LOGE("Target module %s not loaded yet", TargetLibName);
+    uint32_t sig = 0;
+    uintptr_t base = FindVerifiedBase(&sig);
+
+    if (base == 0) {
+        snprintf(g_StatusMsg, sizeof(g_StatusMsg), "[ERR: BASE NOT IN RANGE]");
         return false;
     }
 
-    uintptr_t base = (uintptr_t)g_TargetModule.start_address;
+    if (sig != EXPECTED_SIG_TAKE_1) {
+        snprintf(g_StatusMsg, sizeof(g_StatusMsg), "[SIG MISMATCH: 0x%X]", sig);
+        return false;
+    }
 
     patches.godModeCollide          = MemoryPatch::createWithHex(base + 0x2C26478, HEX_RET_ZERO);
     patches.godModeGameOver         = MemoryPatch::createWithHex(base + 0x2CD00D0, HEX_RET_VOID);
@@ -80,6 +159,7 @@ static bool InitPatchesSafe() {
     patches.isUnlocked              = MemoryPatch::createWithHex(base + 0x2AB1110, HEX_RET_ONE);
     patches.isCharUnlocked          = MemoryPatch::createWithHex(base + 0x2AB1390, HEX_RET_ONE);
 
+    snprintf(g_StatusMsg, sizeof(g_StatusMsg), "[ACTIVE - VERIFIED]");
     g_PatchesReady = true;
     return true;
 }
@@ -242,10 +322,8 @@ void DrawRoyalModMenu() {
     ImVec2 p_min = ImGui::GetWindowPos();
     ImVec2 p_max = ImVec2(p_min.x + ImGui::GetWindowSize().x, p_min.y + ImGui::GetWindowSize().y);
     ImDrawList* dl = ImGui::GetWindowDrawList();
-
     dl->AddRect(ImVec2(p_min.x + 2, p_min.y + 2), ImVec2(p_max.x - 2, p_max.y - 2), IM_COL32(210, 30, 30, 160), 16.0f, 0, 4.0f);
     dl->AddRect(ImVec2(p_min.x + 8, p_min.y + 8), ImVec2(p_max.x - 8, p_max.y - 8), IM_COL32(225, 180, 80, 220), 12.0f, 0, 2.0f);
-
     float mid_y = (p_min.y + p_max.y) * 0.5f;
     dl->AddQuadFilled(ImVec2(p_min.x + 8, mid_y - 12), ImVec2(p_min.x + 20, mid_y), ImVec2(p_min.x + 8, mid_y + 12), ImVec2(p_min.x - 4, mid_y), IM_COL32(220, 40, 40, 255));
     dl->AddQuadFilled(ImVec2(p_max.x - 8, mid_y - 12), ImVec2(p_max.x + 4, mid_y), ImVec2(p_max.x - 8, mid_y + 12), ImVec2(p_max.x - 20, mid_y), IM_COL32(220, 40, 40, 255));
@@ -257,12 +335,10 @@ void DrawRoyalModMenu() {
     ImGui::Text("BLACK X GIMI");
     ImGui::PopStyleColor();
     ImGui::SetWindowFontScale(1.0f);
-
     ImGui::SameLine();
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.92f, 0.78f, 0.45f, 1.0f));
     ImGui::Text("  |  ROYAL VIP");
     ImGui::PopStyleColor();
-
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.75f, 0.75f, 0.78f, 0.9f));
     ImGui::Text("BLACK & CRIMSON GOLD EDITION");
     ImGui::PopStyleColor();
@@ -315,8 +391,8 @@ void DrawRoyalModMenu() {
     ImGui::Text("Status: ");
     ImGui::PopStyleColor();
     ImGui::SameLine();
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.20f, 0.90f, 0.40f, 1.0f));
-    ImGui::Text("[SAFE - TAP SWITCH]");
+    ImGui::PushStyleColor(ImGuiCol_Text, g_PatchesReady ? ImVec4(0.20f, 0.90f, 0.40f, 1.0f) : ImVec4(0.95f, 0.65f, 0.20f, 1.0f));
+    ImGui::Text("%s", g_StatusMsg);
     ImGui::PopStyleColor();
 
     ImGui::SetCursorPosY(ImGui::GetWindowSize().y - 46.0f);

@@ -27,11 +27,12 @@ static bool                 g_MenuOpen = true;
 static char                 g_StatusMsg[96] = "[SAFE - TAP SWITCH]";
 
 // Toggles State
-static bool bGodMode   = false;
-static bool bNoWobble  = false;
-static bool bFreeBuy   = false;
-static bool bNoSpend   = false;
-static bool bUnlockAll = false;
+static bool bGodMode     = false;
+static bool bNoWobble    = false;
+static bool bFreeBuy     = false;
+static bool bNoSpend     = false;
+static bool bUnlockAll   = false;
+static bool bRemoveAds   = false;
 
 constexpr const char* HEX_RET_VOID = "C0 03 5F D6";
 constexpr const char* HEX_RET_ZERO = "00 00 80 52 C0 03 5F D6";
@@ -41,8 +42,8 @@ constexpr uintptr_t RVA_TAKE_CURRENCY_1 = 0x2B169AC;
 constexpr uint32_t  EXPECTED_SIG_TAKE_1 = 0xF81A0FFE;
 
 struct ModPatches {
-    MemoryPatch godModeCollide;
     MemoryPatch godModeGameOver;
+    MemoryPatch canAcceptMove;
     MemoryPatch noWobble1;
     MemoryPatch noWobble2;
     MemoryPatch takeCurrency1;
@@ -52,6 +53,12 @@ struct ModPatches {
     MemoryPatch hasEnoughDynamite;
     MemoryPatch isUnlocked;
     MemoryPatch isCharUnlocked;
+    MemoryPatch charMgrIsCharUnlocked;
+    MemoryPatch hideCharBadge;
+    MemoryPatch shouldHideChar;
+    MemoryPatch customIsLocked1;
+    MemoryPatch customIsLocked2;
+    MemoryPatch removeAdsBackend;
 } patches;
 
 struct Il2CppMapInfo {
@@ -147,19 +154,36 @@ static bool InitPatchesSafe() {
         return false;
     }
 
-    patches.godModeCollide          = MemoryPatch::createWithHex(base + 0x2C26478, HEX_RET_ZERO);
+    // God Mode & Movement (keeps coin pickup intact)
     patches.godModeGameOver         = MemoryPatch::createWithHex(base + 0x2CD00D0, HEX_RET_VOID);
+    patches.canAcceptMove           = MemoryPatch::createWithHex(base + 0x2CB1F58, HEX_RET_ONE);
     patches.noWobble1               = MemoryPatch::createWithHex(base + 0x2C722C4, HEX_RET_VOID);
     patches.noWobble2               = MemoryPatch::createWithHex(base + 0x2C82D28, HEX_RET_VOID);
 
+    // Economy & No Spend
     patches.takeCurrency1           = MemoryPatch::createWithHex(base + 0x2B169AC, HEX_RET_ZERO);
     patches.takeCurrency2           = MemoryPatch::createWithHex(base + 0x2B1F7BC, HEX_RET_ZERO);
     patches.takeCurrencyNoAnalytics = MemoryPatch::createWithHex(base + 0x2B1F844, HEX_RET_VOID);
     patches.hasEnoughCurrency       = MemoryPatch::createWithHex(base + 0x2AFBE00, HEX_RET_ONE);
     patches.hasEnoughDynamite       = MemoryPatch::createWithHex(base + 0x2AFBDC8, HEX_RET_ONE);
 
+    // Unlocks (CharacterManager + CustomizationsManager + HiddenCharacterManager)
     patches.isUnlocked              = MemoryPatch::createWithHex(base + 0x2AB1110, HEX_RET_ONE);
     patches.isCharUnlocked          = MemoryPatch::createWithHex(base + 0x2AB1390, HEX_RET_ONE);
+    patches.charMgrIsCharUnlocked   = MemoryPatch::createWithHex(base + 0x2B23D98, HEX_RET_ONE);
+    patches.hideCharBadge           = MemoryPatch::createWithHex(base + 0x2AB131C, HEX_RET_ZERO);
+    patches.shouldHideChar          = MemoryPatch::createWithHex(base + 0x2B295F4, HEX_RET_ZERO);
+    patches.customIsLocked1         = MemoryPatch::createWithHex(base + 0x2A87474, HEX_RET_ZERO);
+    patches.customIsLocked2         = MemoryPatch::createWithHex(base + 0x2BF02DC, HEX_RET_ZERO);
+
+    // RemoveAdsManager direct backend flag
+    patches.removeAdsBackend        = MemoryPatch::createWithHex(base + 0x2AF4BD4, HEX_RET_ONE);
+
+    LOGI("InitPatchesSafe: valid -> charMgr=%d locked1=%d locked2=%d ads=%d",
+         patches.charMgrIsCharUnlocked.isValid(),
+         patches.customIsLocked1.isValid(),
+         patches.customIsLocked2.isValid(),
+         patches.removeAdsBackend.isValid());
 
     snprintf(g_StatusMsg, sizeof(g_StatusMsg), "[ACTIVE - VERIFIED]");
     g_PatchesReady = true;
@@ -314,9 +338,9 @@ void DrawRoyalModMenu() {
 
     float menu_w = (g_GlWidth > 0) ? (g_GlWidth * 0.90f) : 620.0f;
     if (menu_w > 760.0f) menu_w = 760.0f;
-    float menu_h = 660.0f;
+    float menu_h = 720.0f;
 
-    ImGui::SetNextWindowPos(ImVec2((g_GlWidth - menu_w) * 0.5f, g_GlHeight * 0.14f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos(ImVec2((g_GlWidth - menu_w) * 0.5f, g_GlHeight * 0.12f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(menu_w, menu_h), ImGuiCond_FirstUseEver);
 
     ImGui::Begin("##BlackXGimiMenu", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse);
@@ -349,11 +373,11 @@ void DrawRoyalModMenu() {
     DrawSectionHeader("GOD MODE & MOVEMENT");
     if (RoyalSwitch("God Mode (No Crash)", &bGodMode)) {
         if (bGodMode) {
-            SafeModify(patches.godModeCollide);
             SafeModify(patches.godModeGameOver);
+            SafeModify(patches.canAcceptMove);
         } else {
-            SafeRestore(patches.godModeCollide);
             SafeRestore(patches.godModeGameOver);
+            SafeRestore(patches.canAcceptMove);
         }
     }
     if (RoyalSwitch("No Wobble (No Stumble)", &bNoWobble)) {
@@ -373,15 +397,32 @@ void DrawRoyalModMenu() {
     if (RoyalSwitch("No Spend (Keep Currency)", &bNoSpend)) {
         SyncEconomyPatches();
     }
+    if (RoyalSwitch("Remove Ads (Backend)", &bRemoveAds)) {
+        if (bRemoveAds) {
+            SafeModify(patches.removeAdsBackend);
+        } else {
+            SafeRestore(patches.removeAdsBackend);
+        }
+    }
 
     DrawSectionHeader("UNLOCKS & UTILITY");
     if (RoyalSwitch("Unlock All Characters", &bUnlockAll)) {
         if (bUnlockAll) {
             SafeModify(patches.isUnlocked);
             SafeModify(patches.isCharUnlocked);
+            SafeModify(patches.charMgrIsCharUnlocked);
+            SafeModify(patches.hideCharBadge);
+            SafeModify(patches.shouldHideChar);
+            SafeModify(patches.customIsLocked1);
+            SafeModify(patches.customIsLocked2);
         } else {
             SafeRestore(patches.isUnlocked);
             SafeRestore(patches.isCharUnlocked);
+            SafeRestore(patches.charMgrIsCharUnlocked);
+            SafeRestore(patches.hideCharBadge);
+            SafeRestore(patches.shouldHideChar);
+            SafeRestore(patches.customIsLocked1);
+            SafeRestore(patches.customIsLocked2);
         }
     }
 

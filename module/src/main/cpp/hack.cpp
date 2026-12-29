@@ -293,17 +293,20 @@ void hack_start(const char* _game_data_dir) {
     } while (g_TargetModule.size <= 0);
     LOGI("%s: %p - %p", TargetLibName, g_TargetModule.start_address, g_TargetModule.end_address);
     sleep(10);
-    patches.godModeCollide          = MemoryPatch::createWithHex(TargetLibName, 0x2C26478, "00 00 80 D2 C0 03 5F D6");
-    patches.godModeGameOver         = MemoryPatch::createWithHex(TargetLibName, 0x2CD00D0, "C0 03 5F D6");
-    patches.noWobble1               = MemoryPatch::createWithHex(TargetLibName, 0x2C722C4, "C0 03 5F D6");
-    patches.noWobble2               = MemoryPatch::createWithHex(TargetLibName, 0x2C82D28, "C0 03 5F D6");
-    patches.takeCurrency1           = MemoryPatch::createWithHex(TargetLibName, 0x2B169AC, "00 00 80 D2 C0 03 5F D6");
-    patches.takeCurrency2           = MemoryPatch::createWithHex(TargetLibName, 0x2B1F7BC, "00 00 80 D2 C0 03 5F D6");
-    patches.takeCurrencyNoAnalytics = MemoryPatch::createWithHex(TargetLibName, 0x2B1F844, "C0 03 5F D6");
-    patches.hasEnoughCurrency       = MemoryPatch::createWithHex(TargetLibName, 0x2AFBE00, "20 00 80 D2 C0 03 5F D6");
-    patches.hasEnoughDynamite       = MemoryPatch::createWithHex(TargetLibName, 0x2AFBDC8, "20 00 80 D2 C0 03 5F D6");
-    patches.isUnlocked              = MemoryPatch::createWithHex(TargetLibName, 0x2AB1110, "20 00 80 D2 C0 03 5F D6");
-    patches.isCharUnlocked          = MemoryPatch::createWithHex(TargetLibName, 0x2AB1390, "20 00 80 D2 C0 03 5F D6");
+
+    uintptr_t base = (uintptr_t)g_TargetModule.start_address;
+
+    patches.godModeCollide          = MemoryPatch::createWithHex(base + 0x2C26478, "00 00 80 D2 C0 03 5F D6");
+    patches.godModeGameOver         = MemoryPatch::createWithHex(base + 0x2CD00D0, "C0 03 5F D6");
+    patches.noWobble1               = MemoryPatch::createWithHex(base + 0x2C722C4, "C0 03 5F D6");
+    patches.noWobble2               = MemoryPatch::createWithHex(base + 0x2C82D28, "C0 03 5F D6");
+    patches.takeCurrency1           = MemoryPatch::createWithHex(base + 0x2B169AC, "00 00 80 D2 C0 03 5F D6");
+    patches.takeCurrency2           = MemoryPatch::createWithHex(base + 0x2B1F7BC, "00 00 80 D2 C0 03 5F D6");
+    patches.takeCurrencyNoAnalytics = MemoryPatch::createWithHex(base + 0x2B1F844, "C0 03 5F D6");
+    patches.hasEnoughCurrency       = MemoryPatch::createWithHex(base + 0x2AFBE00, "20 00 80 D2 C0 03 5F D6");
+    patches.hasEnoughDynamite       = MemoryPatch::createWithHex(base + 0x2AFBDC8, "20 00 80 D2 C0 03 5F D6");
+    patches.isUnlocked              = MemoryPatch::createWithHex(base + 0x2AB1110, "20 00 80 D2 C0 03 5F D6");
+    patches.isCharUnlocked          = MemoryPatch::createWithHex(base + 0x2AB1390, "20 00 80 D2 C0 03 5F D6");
     g_PatchesReady = true;
 }
 

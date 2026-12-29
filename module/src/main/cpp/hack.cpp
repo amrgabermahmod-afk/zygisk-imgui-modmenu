@@ -54,12 +54,11 @@ bool RoyalSwitch(const char* label, bool* v) {
     ImGuiContext& g = *GImGui;
     const ImGuiStyle& style = g.Style;
     const ImGuiID id = window->GetID(label);
-    const ImVec2 label_size = ImGui::CalcTextSize(label, NULL, true);
 
-    float height = 46.0f;
-    float width = height * 1.85f;
+    float height = 42.0f;
+    float width = 76.0f;
     float avail_w = ImGui::GetContentRegionAvail().x;
-    
+
     ImVec2 pos = window->DC.CursorPos;
     ImRect total_bb(pos, ImVec2(pos.x + avail_w, pos.y + height + 8.0f));
     ImGui::ItemSize(total_bb, style.FramePadding.y);
@@ -72,15 +71,21 @@ bool RoyalSwitch(const char* label, bool* v) {
     ImDrawList* draw_list = window->DrawList;
 
     ImU32 gold_col = IM_COL32(235, 195, 100, 255);
-    ImU32 text_col = *v ? IM_COL32(255, 255, 255, 255) : IM_COL32(200, 200, 205, 230);
-    draw_list->AddCircleFilled(ImVec2(pos.x + 12.0f, pos.y + height * 0.5f), 5.0f, gold_col);
-    
-    std::string full_label = std::string(label) + (*v ? " [ON]" : " [OFF]");
-    draw_list->AddText(ImVec2(pos.x + 28.0f, pos.y + (height - label_size.y) * 0.5f), text_col, full_label.c_str());
+    ImU32 text_col = *v ? IM_COL32(255, 255, 255, 255) : IM_COL32(205, 205, 212, 235);
+    draw_list->AddCircleFilled(ImVec2(pos.x + 10.0f, pos.y + height * 0.5f), 4.5f, gold_col);
 
-    ImVec2 sw_min(pos.x + avail_w - width - 10.0f, pos.y + 4.0f);
+    ImVec2 sw_min(pos.x + avail_w - width - 8.0f, pos.y + 4.0f);
     ImVec2 sw_max(sw_min.x + width, sw_min.y + height - 8.0f);
     float radius = (sw_max.y - sw_min.y) * 0.5f;
+
+    std::string full_label = std::string(label) + (*v ? " [ON]" : " [OFF]");
+    float max_text_w = (sw_min.x - pos.x) - 30.0f;
+    if (max_text_w < 40.0f) max_text_w = 40.0f;
+
+    ImVec2 text_pos(pos.x + 24.0f, pos.y + (height - ImGui::GetTextLineHeight()) * 0.5f);
+    draw_list->PushClipRect(ImVec2(text_pos.x, pos.y), ImVec2(text_pos.x + max_text_w, pos.y + height), true);
+    draw_list->AddText(text_pos, text_col, full_label.c_str());
+    draw_list->PopClipRect();
 
     ImU32 bg_col = *v ? IM_COL32(200, 25, 25, 255) : IM_COL32(45, 45, 52, 255);
     ImU32 border_col = *v ? IM_COL32(255, 190, 70, 255) : IM_COL32(100, 100, 110, 180);
@@ -128,18 +133,18 @@ void SetupImGui() {
     ImGuiStyle& style = ImGui::GetStyle();
     style.WindowRounding = 16.0f;
     style.WindowBorderSize = 0.0f;
-    style.WindowPadding = ImVec2(24.0f, 20.0f);
+    style.WindowPadding = ImVec2(20.0f, 18.0f);
     style.Colors[ImGuiCol_WindowBg] = ImVec4(0.06f, 0.06f, 0.08f, 0.94f);
 
     ImFontConfig font_cfg;
-    font_cfg.SizePixels = 26.0f;
+    font_cfg.SizePixels = 22.0f;
     io.Fonts->AddFontDefault(&font_cfg);
-    style.ScaleAllSizes(1.4f);
+    style.ScaleAllSizes(1.15f);
 }
 
 void DrawRoyalModMenu() {
-    ImGui::SetNextWindowPos(ImVec2(40, 40), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(230, 75), ImGuiCond_Always);
+    ImGui::SetNextWindowPos(ImVec2(30, 30), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(210, 68), ImGuiCond_Always);
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.08f, 0.05f, 0.05f, 0.92f));
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.10f, 0.10f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.90f, 0.15f, 0.15f, 1.0f));
@@ -154,8 +159,12 @@ void DrawRoyalModMenu() {
 
     if (!g_MenuOpen) return;
 
-    ImGui::SetNextWindowPos(ImVec2(g_GlWidth * 0.5f - 310.0f, g_GlHeight * 0.15f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(620.0f, 760.0f), ImGuiCond_FirstUseEver);
+    float menu_w = (g_GlWidth > 0) ? (g_GlWidth * 0.90f) : 620.0f;
+    if (menu_w > 760.0f) menu_w = 760.0f;
+    float menu_h = 620.0f;
+
+    ImGui::SetNextWindowPos(ImVec2((g_GlWidth - menu_w) * 0.5f, g_GlHeight * 0.14f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(menu_w, menu_h), ImGuiCond_FirstUseEver);
 
     ImGui::Begin("##BlackXGimiMenu", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse);
 
@@ -170,7 +179,7 @@ void DrawRoyalModMenu() {
     dl->AddQuadFilled(ImVec2(p_min.x + 8, mid_y - 12), ImVec2(p_min.x + 20, mid_y), ImVec2(p_min.x + 8, mid_y + 12), ImVec2(p_min.x - 4, mid_y), IM_COL32(220, 40, 40, 255));
     dl->AddQuadFilled(ImVec2(p_max.x - 8, mid_y - 12), ImVec2(p_max.x + 4, mid_y), ImVec2(p_max.x - 8, mid_y + 12), ImVec2(p_max.x - 20, mid_y), IM_COL32(220, 40, 40, 255));
 
-    ImGui::SetWindowFontScale(1.45f);
+    ImGui::SetWindowFontScale(1.30f);
     ImVec2 title_pos = ImGui::GetCursorScreenPos();
     dl->AddText(ImVec2(title_pos.x + 2, title_pos.y + 2), IM_COL32(235, 185, 75, 255), "BLACK X GIMI");
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.92f, 0.14f, 0.14f, 1.0f));
@@ -180,11 +189,11 @@ void DrawRoyalModMenu() {
 
     ImGui::SameLine();
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.92f, 0.78f, 0.45f, 1.0f));
-    ImGui::Text("  |  ROYAL MOD MENU");
+    ImGui::Text("  |  ROYAL VIP");
     ImGui::PopStyleColor();
 
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.75f, 0.75f, 0.78f, 0.9f));
-    ImGui::Text("BLACK & CRIMSON GOLD EDITION  -  VIP ACCESS");
+    ImGui::Text("BLACK & CRIMSON GOLD EDITION");
     ImGui::PopStyleColor();
     ImGui::Spacing();
 
@@ -213,7 +222,7 @@ void DrawRoyalModMenu() {
     }
 
     DrawSectionHeader("CURRENCY & FREE SHOP");
-    if (RoyalSwitch("No Spend (Free Purchases)", &bNoSpend)) {
+    if (RoyalSwitch("No Spend (Free Shop)", &bNoSpend)) {
         if (g_PatchesReady) {
             if (bNoSpend) {
                 patches.takeCurrency1.Modify();
@@ -232,7 +241,7 @@ void DrawRoyalModMenu() {
     }
 
     DrawSectionHeader("UNLOCKS & UTILITY");
-    if (RoyalSwitch("Unlock All Characters & Items", &bUnlockAll)) {
+    if (RoyalSwitch("Unlock All Characters", &bUnlockAll)) {
         if (g_PatchesReady) {
             if (bUnlockAll) {
                 patches.isUnlocked.Modify();
@@ -245,19 +254,27 @@ void DrawRoyalModMenu() {
     }
 
     ImGui::Spacing();
+    ImVec2 dot_pos = ImGui::GetCursorScreenPos();
+    dl->AddCircleFilled(ImVec2(dot_pos.x + 6.0f, dot_pos.y + ImGui::GetTextLineHeight() * 0.5f), 4.5f, IM_COL32(235, 195, 100, 255));
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 18.0f);
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.92f, 0.76f, 0.38f, 1.0f));
-    ImGui::Text("• Bypass Status: ");
+    ImGui::Text("Status: ");
     ImGui::PopStyleColor();
     ImGui::SameLine();
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.20f, 0.90f, 0.40f, 1.0f));
-    ImGui::Text("[SECURED - PLAY GAMES SAFE]");
+    ImGui::Text(g_PatchesReady ? "[READY - SAFE]" : "[LOADING...]");
     ImGui::PopStyleColor();
 
-    ImGui::SetCursorPosY(ImGui::GetWindowSize().y - 50.0f);
-    ImGui::GetWindowDrawList()->AddLine(ImGui::GetCursorScreenPos(), ImVec2(ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x, ImGui::GetCursorScreenPos().y), IM_COL32(215, 175, 85, 90), 1.0f);
+    ImGui::SetCursorPosY(ImGui::GetWindowSize().y - 46.0f);
+    ImGui::GetWindowDrawList()->AddLine(
+        ImGui::GetCursorScreenPos(),
+        ImVec2(ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x, ImGui::GetCursorScreenPos().y),
+        IM_COL32(215, 175, 85, 90),
+        1.0f
+    );
     ImGui::Spacing();
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.85f, 0.70f, 0.40f, 0.95f));
-    ImGui::Text("TAP [HIDE VIP] TO MINIMIZE  •  LICENSE: LIFETIME ROYAL");
+    ImGui::Text("TAP [HIDE VIP] TO MINIMIZE | ROYAL EDITION");
     ImGui::PopStyleColor();
 
     ImGui::End();
@@ -292,7 +309,7 @@ void hack_start(const char* _game_data_dir) {
         g_TargetModule = utils::find_module(TargetLibName);
     } while (g_TargetModule.size <= 0);
     LOGI("%s: %p - %p", TargetLibName, g_TargetModule.start_address, g_TargetModule.end_address);
-    sleep(10);
+    sleep(15);
 
     uintptr_t base = (uintptr_t)g_TargetModule.start_address;
 

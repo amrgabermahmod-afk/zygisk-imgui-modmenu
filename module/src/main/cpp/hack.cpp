@@ -18,7 +18,11 @@
 #include "imgui_impl_opengl3.h"
 #include "MemoryPatch.h"
 
-static int                  g_GlHeight, g_GlWidth;
+#if __has_include("Dobby/dobby.h")
+#include "Dobby/dobby.h"
+#endif
+
+static int                  g_GlHeight = 0, g_GlWidth = 0;
 static bool                 g_IsSetup = false;
 static bool                 g_PatchesReady = false;
 static std::string          g_IniFileName = "";
@@ -26,12 +30,17 @@ static utils::module_info   g_TargetModule{};
 static bool                 g_MenuOpen = true;
 
 // Toggles State
-static bool bGodMode = false;
-static bool bNoWobble = false;
-static bool bNoSpend = false;
-static bool bUnlockAll = false;
+static bool bGodMode   = false;
+static bool bNoWobble  = false;
+static bool bFreeBuy   = false; // أولوية الشراء المباشر (HasEnoughCurrency + HasEnoughDynamite)
+static bool bNoSpend   = false; // منع الخصم (TakeCurrency*)
+static bool bUnlockAll = false; // IsUnlocked + IsCharacterUnlocked فقط (بدون ShouldHideCharacter)
 
-// Memory Patches (ARM64)
+// ARM64 Little-Endian Hex (W0 = 32-bit for Int32 / Boolean)
+constexpr const char* HEX_RET_VOID = "C0 03 5F D6";
+constexpr const char* HEX_RET_ZERO = "00 00 80 52 C0 03 5F D6";
+constexpr const char* HEX_RET_ONE  = "20 00 80 52 C0 03 5F D6";
+
 struct ModPatches {
     MemoryPatch godModeCollide;
     MemoryPatch godModeGameOver;
@@ -46,7 +55,65 @@ struct ModPatches {
     MemoryPatch isCharUnlocked;
 } patches;
 
-// Custom Royal Toggle Switch Widget
+static bool InitPatchesSafe() {
+    if (g_PatchesReady) return true;
+
+    g_TargetModule = utils::find_module(TargetLibName);
+    if (g_TargetModule.start_address == 0 || g_TargetModule.size <= 0) {
+        LOGE("Target module %s not loaded yet", TargetLibName);
+        return false;
+    }
+
+    uintptr_t base = (uintptr_t)g_TargetModule.start_address;
+
+    patches.godModeCollide          = MemoryPatch::createWithHex(base + 0x2C26478, HEX_RET_ZERO);
+    patches.godModeGameOver         = MemoryPatch::createWithHex(base + 0x2CD00D0, HEX_RET_VOID);
+    patches.noWobble1               = MemoryPatch::createWithHex(base + 0x2C722C4, HEX_RET_VOID);
+    patches.noWobble2               = MemoryPatch::createWithHex(base + 0x2C82D28, HEX_RET_VOID);
+
+    patches.takeCurrency1           = MemoryPatch::createWithHex(base + 0x2B169AC, HEX_RET_ZERO);
+    patches.takeCurrency2           = MemoryPatch::createWithHex(base + 0x2B1F7BC, HEX_RET_ZERO);
+    patches.takeCurrencyNoAnalytics = MemoryPatch::createWithHex(base + 0x2B1F844, HEX_RET_VOID);
+    patches.hasEnoughCurrency       = MemoryPatch::createWithHex(base + 0x2AFBE00, HEX_RET_ONE);
+    patches.hasEnoughDynamite       = MemoryPatch::createWithHex(base + 0x2AFBDC8, HEX_RET_ONE);
+
+    patches.isUnlocked              = MemoryPatch::createWithHex(base + 0x2AB1110, HEX_RET_ONE);
+    patches.isCharUnlocked          = MemoryPatch::createWithHex(base + 0x2AB1390, HEX_RET_ONE);
+
+    g_PatchesReady = true;
+    return true;
+}
+
+static void SafeModify(MemoryPatch& p) {
+    if (p.isValid()) p.Modify();
+}
+
+static void SafeRestore(MemoryPatch& p) {
+    if (p.isValid()) p.Restore();
+}
+
+static void SyncEconomyPatches() {
+    if (!g_PatchesReady) return;
+
+    if (bFreeBuy) {
+        SafeModify(patches.hasEnoughCurrency);
+        SafeModify(patches.hasEnoughDynamite);
+    } else {
+        SafeRestore(patches.hasEnoughCurrency);
+        SafeRestore(patches.hasEnoughDynamite);
+    }
+
+    if (bNoSpend) {
+        SafeModify(patches.takeCurrency1);
+        SafeModify(patches.takeCurrency2);
+        SafeModify(patches.takeCurrencyNoAnalytics);
+    } else {
+        SafeRestore(patches.takeCurrency1);
+        SafeRestore(patches.takeCurrency2);
+        SafeRestore(patches.takeCurrencyNoAnalytics);
+    }
+}
+
 bool RoyalSwitch(const char* label, bool* v) {
     ImGuiWindow* window = ImGui::GetCurrentWindow();
     if (window->SkipItems) return false;
@@ -66,7 +133,11 @@ bool RoyalSwitch(const char* label, bool* v) {
 
     bool hovered, held;
     bool pressed = ImGui::ButtonBehavior(total_bb, id, &hovered, &held);
-    if (pressed) *v = !(*v);
+    if (pressed) {
+        if (InitPatchesSafe()) {
+            *v = !(*v);
+        }
+    }
 
     ImDrawList* draw_list = window->DrawList;
 
@@ -100,7 +171,7 @@ bool RoyalSwitch(const char* label, bool* v) {
     ImU32 knob_col = *v ? IM_COL32(255, 235, 175, 255) : IM_COL32(150, 150, 160, 255);
     draw_list->AddCircleFilled(ImVec2(knob_x, sw_min.y + radius), radius - 4.0f, knob_col);
 
-    return pressed;
+    return pressed && g_PatchesReady;
 }
 
 void DrawSectionHeader(const char* title) {
@@ -161,7 +232,7 @@ void DrawRoyalModMenu() {
 
     float menu_w = (g_GlWidth > 0) ? (g_GlWidth * 0.90f) : 620.0f;
     if (menu_w > 760.0f) menu_w = 760.0f;
-    float menu_h = 620.0f;
+    float menu_h = 660.0f;
 
     ImGui::SetNextWindowPos(ImVec2((g_GlWidth - menu_w) * 0.5f, g_GlHeight * 0.14f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(menu_w, menu_h), ImGuiCond_FirstUseEver);
@@ -199,57 +270,40 @@ void DrawRoyalModMenu() {
 
     DrawSectionHeader("GOD MODE & MOVEMENT");
     if (RoyalSwitch("God Mode (No Crash)", &bGodMode)) {
-        if (g_PatchesReady) {
-            if (bGodMode) {
-                patches.godModeCollide.Modify();
-                patches.godModeGameOver.Modify();
-            } else {
-                patches.godModeCollide.Restore();
-                patches.godModeGameOver.Restore();
-            }
+        if (bGodMode) {
+            SafeModify(patches.godModeCollide);
+            SafeModify(patches.godModeGameOver);
+        } else {
+            SafeRestore(patches.godModeCollide);
+            SafeRestore(patches.godModeGameOver);
         }
     }
     if (RoyalSwitch("No Wobble (No Stumble)", &bNoWobble)) {
-        if (g_PatchesReady) {
-            if (bNoWobble) {
-                patches.noWobble1.Modify();
-                patches.noWobble2.Modify();
-            } else {
-                patches.noWobble1.Restore();
-                patches.noWobble2.Restore();
-            }
+        if (bNoWobble) {
+            SafeModify(patches.noWobble1);
+            SafeModify(patches.noWobble2);
+        } else {
+            SafeRestore(patches.noWobble1);
+            SafeRestore(patches.noWobble2);
         }
     }
 
     DrawSectionHeader("CURRENCY & FREE SHOP");
-    if (RoyalSwitch("No Spend (Free Shop)", &bNoSpend)) {
-        if (g_PatchesReady) {
-            if (bNoSpend) {
-                patches.takeCurrency1.Modify();
-                patches.takeCurrency2.Modify();
-                patches.takeCurrencyNoAnalytics.Modify();
-                patches.hasEnoughCurrency.Modify();
-                patches.hasEnoughDynamite.Modify();
-            } else {
-                patches.takeCurrency1.Restore();
-                patches.takeCurrency2.Restore();
-                patches.takeCurrencyNoAnalytics.Restore();
-                patches.hasEnoughCurrency.Restore();
-                patches.hasEnoughDynamite.Restore();
-            }
-        }
+    if (RoyalSwitch("Free Buy (Tap To Buy)", &bFreeBuy)) {
+        SyncEconomyPatches();
+    }
+    if (RoyalSwitch("No Spend (Keep Currency)", &bNoSpend)) {
+        SyncEconomyPatches();
     }
 
     DrawSectionHeader("UNLOCKS & UTILITY");
     if (RoyalSwitch("Unlock All Characters", &bUnlockAll)) {
-        if (g_PatchesReady) {
-            if (bUnlockAll) {
-                patches.isUnlocked.Modify();
-                patches.isCharUnlocked.Modify();
-            } else {
-                patches.isUnlocked.Restore();
-                patches.isCharUnlocked.Restore();
-            }
+        if (bUnlockAll) {
+            SafeModify(patches.isUnlocked);
+            SafeModify(patches.isCharUnlocked);
+        } else {
+            SafeRestore(patches.isUnlocked);
+            SafeRestore(patches.isCharUnlocked);
         }
     }
 
@@ -262,7 +316,7 @@ void DrawRoyalModMenu() {
     ImGui::PopStyleColor();
     ImGui::SameLine();
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.20f, 0.90f, 0.40f, 1.0f));
-    ImGui::Text(g_PatchesReady ? "[READY - SAFE]" : "[LOADING...]");
+    ImGui::Text("[SAFE - TAP SWITCH]");
     ImGui::PopStyleColor();
 
     ImGui::SetCursorPosY(ImGui::GetWindowSize().y - 46.0f);
@@ -276,7 +330,6 @@ void DrawRoyalModMenu() {
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.85f, 0.70f, 0.40f, 0.95f));
     ImGui::Text("TAP [HIDE VIP] TO MINIMIZE | ROYAL EDITION");
     ImGui::PopStyleColor();
-
     ImGui::End();
 }
 
@@ -302,46 +355,22 @@ static EGLBoolean hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
     return old_eglSwapBuffers(dpy, surface);
 }
 
-void hack_start(const char* _game_data_dir) {
-    LOGI("hack start | %s", _game_data_dir);
-    do {
-        sleep(1);
-        g_TargetModule = utils::find_module(TargetLibName);
-    } while (g_TargetModule.size <= 0);
-    LOGI("%s: %p - %p", TargetLibName, g_TargetModule.start_address, g_TargetModule.end_address);
-    sleep(15);
-
-    uintptr_t base = (uintptr_t)g_TargetModule.start_address;
-
-    patches.godModeCollide          = MemoryPatch::createWithHex(base + 0x2C26478, "00 00 80 D2 C0 03 5F D6");
-    patches.godModeGameOver         = MemoryPatch::createWithHex(base + 0x2CD00D0, "C0 03 5F D6");
-    patches.noWobble1               = MemoryPatch::createWithHex(base + 0x2C722C4, "C0 03 5F D6");
-    patches.noWobble2               = MemoryPatch::createWithHex(base + 0x2C82D28, "C0 03 5F D6");
-    patches.takeCurrency1           = MemoryPatch::createWithHex(base + 0x2B169AC, "00 00 80 D2 C0 03 5F D6");
-    patches.takeCurrency2           = MemoryPatch::createWithHex(base + 0x2B1F7BC, "00 00 80 D2 C0 03 5F D6");
-    patches.takeCurrencyNoAnalytics = MemoryPatch::createWithHex(base + 0x2B1F844, "C0 03 5F D6");
-    patches.hasEnoughCurrency       = MemoryPatch::createWithHex(base + 0x2AFBE00, "20 00 80 D2 C0 03 5F D6");
-    patches.hasEnoughDynamite       = MemoryPatch::createWithHex(base + 0x2AFBDC8, "20 00 80 D2 C0 03 5F D6");
-    patches.isUnlocked              = MemoryPatch::createWithHex(base + 0x2AB1110, "20 00 80 D2 C0 03 5F D6");
-    patches.isCharUnlocked          = MemoryPatch::createWithHex(base + 0x2AB1390, "20 00 80 D2 C0 03 5F D6");
-    g_PatchesReady = true;
-}
-
 void hack_prepare(const char* _game_data_dir) {
     LOGI("hack thread: %d", gettid());
-    int api_level = utils::get_android_api_level();
-    LOGI("api level: %d", api_level);
     g_IniFileName = std::string(_game_data_dir) + "/files/imgui.ini";
-    sleep(5);
+    sleep(3);
+
     void* sym_input = DobbySymbolResolver("/system/lib/libinput.so", "_ZN7android13InputConsumer21initializeMotionEventEPNS_11MotionEventEPKNS_12InputMessageE");
     if (NULL != sym_input) {
         DobbyHook((void*)sym_input, (dobby_dummy_func_t)myInput, (dobby_dummy_func_t*)&origInput);
     }
+
     void* egl_handle = xdl_open("libEGL.so", 0);
-    void* eglSwapBuffers = xdl_sym(egl_handle, "eglSwapBuffers", nullptr);
-    if (NULL != eglSwapBuffers) {
-        utils::hook((void*)eglSwapBuffers, (func_t)hook_eglSwapBuffers, (func_t*)&old_eglSwapBuffers);
+    if (egl_handle != nullptr) {
+        void* eglSwapBuffers = xdl_sym(egl_handle, "eglSwapBuffers", nullptr);
+        if (eglSwapBuffers != nullptr) {
+            utils::hook(eglSwapBuffers, (func_t)hook_eglSwapBuffers, (func_t*)&old_eglSwapBuffers);
+        }
+        xdl_close(egl_handle);
     }
-    xdl_close(egl_handle);
-    hack_start(_game_data_dir);
 }

@@ -92,10 +92,12 @@ static bool IsRangeReadableInMaps(uintptr_t addr, size_t len) {
     char line[512];
     bool ok = false;
     while (fgets(line, sizeof(line), fp)) {
-        uintptr_t start = 0, end = 0;
+        unsigned long start = 0, end = 0;
         char perms[8] = {0};
         if (sscanf(line, "%lx-%lx %4s", &start, &end, perms) == 3) {
-            if (addr >= start && (addr + len) <= end && perms[0] == 'r') {
+            uintptr_t s = static_cast<uintptr_t>(start);
+            uintptr_t e = static_cast<uintptr_t>(end);
+            if (addr >= s && (addr + len) <= e && perms[0] == 'r') {
                 ok = true;
                 break;
             }
